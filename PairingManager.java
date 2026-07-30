@@ -16,7 +16,7 @@ public class PairingManager {
 
     // Start pairing process
     public boolean startPairing(String enteredCode) {
-        if (enteredCode.equals(robotId)) {
+        if (robotId != null && robotId.equals(enteredCode)) {
             isPaired = true;
             System.out.println("Successfully paired with robot: " + robotId);
             return true;
@@ -25,4 +25,25 @@ public class PairingManager {
     }
 
     // Receive personality data from phone
-    public void receivePersonality(String data
+    public void receivePersonality(String data) {
+        if (!isPaired) {
+            throw new IllegalStateException("Pair with a robot before receiving personality data");
+        }
+        personalityData = data;
+    }
+
+    /** Returns the paired robot's personality data, or null when none was received. */
+    public String getPersonalityData() {
+        return personalityData;
+    }
+
+    /** Returns whether this manager completed a pairing successfully. */
+    public boolean isPaired() {
+        return isPaired;
+    }
+
+    /** Returns the generated robot identifier, or null before a code is generated. */
+    public String getRobotId() {
+        return robotId;
+    }
+}
