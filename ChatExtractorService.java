@@ -38,22 +38,14 @@ public class ChatExtractorService extends AccessibilityService {
 
     private static final String TAG = "ChatExtractorService";
 
-    // ============================================================
-    // CONFIGURATION - Add/remove target AI companion apps here
-    // ============================================================
-    private static final String[] TARGET_PACKAGES = {
-            "com.characterai.app",           // Character.AI
-            "ai.replika.app",                // Replika
-            "com.soulapp.android",           // Soulmate / Soul
-            "com.animaapp",                  // Anima
-            "com.paradot",                   // Paradot
-            // Add more companion app package names as needed
-    };
+    // Target apps live in TargetApps.java (shared with tests).
+    private static final String[] TARGET_PACKAGES = TargetApps.PACKAGES;
 
     // ============================================================
     // DATA STORAGE
     // ============================================================
-    private final List<Map<String, String>> extractedMessages = new ArrayList<>();
+    // Bounded, de-duplicated per screen read (MessageStore.java).
+    private final MessageStore store = new MessageStore();
     private String currentForegroundPackage = null;
 
     // Periodic extraction handler (runs every 3 seconds while app is foreground)
@@ -161,12 +153,16 @@ public class ChatExtractorService extends AccessibilityService {
     }
 
     private boolean isTargetPackage(String packageName) {
-        for (String target : TARGET_PACKAGES) {
-            if (target.equals(packageName)) {
-                return true;
-            }
-        }
-        return false;
+        return TargetApps.isTarget(packageName);
+    }
+
+    /**
+     * The window we are about to read or scroll must itself belong to a target app.
+     * Events stop arriving when the user leaves a companion app, so without this the
+     * periodic task kept reading and scrolling whatever app came next.
+     */
+    private boolean activeWindowIsTarget(AccessibilityNodeInfo root) {
+        return root != null && TargetApps.isTarget(root.getPackageName());
     }
 
     // ============================================================
@@ -181,10 +177,17 @@ public class ChatExtractorService extends AccessibilityService {
             @Override
             public void run() {
                 try {
-                    if (currentForegroundPackage != null) {
-                        extractChatMessages();
-                        autoScrollIfPossible();
+                    AccessibilityNodeInfo probe = getRootInActiveWindow();
+                    boolean stillInTarget = activeWindowIsTarget(probe);
+                    if (probe != null) probe.recycle();
+                    if (!stillInTarget) {
+                        // The user left the companion app: stop, and forget which app was open.
+                        currentForegroundPackage = null;
+                        stopPeriodicExtraction();
+                        return;
                     }
+                    extractChatMessages();
+                    autoScrollIfPossible();
                 } catch (Exception e) {
                     Log.e(TAG, "Error during periodic extraction", e);
                 }
@@ -229,6 +232,11 @@ public class ChatExtractorService extends AccessibilityService {
                 Log.w(TAG, "Root node is null - cannot extract");
                 return;
             }
+            if (!activeWindowIsTarget(rootNode)) {
+                return; // never read a window that is not a chosen companion app
+            }
+            currentForegroundPackage = rootNode.getPackageName().toString();
+            screen.clear();
 
             // Strategy 1: Try known view IDs for popular apps
             boolean found = tryAppSpecificExtraction(rootNode);
@@ -238,14 +246,23 @@ public class ChatExtractorService extends AccessibilityService {
                 findMessagesInNode(rootNode);
             }
 
+            int added = store.addScreen(currentForegroundPackage, screen, getCurrentTime());
+            if (added > 0) {
+                // Counts only: message text is private and logcat is readable over adb and in bug reports.
+                Log.d(TAG, "Extracted " + added + " new message(s); " + store.size() + " held");
+            }
         } catch (Exception e) {
             Log.e(TAG, "Critical error during message extraction", e);
         } finally {
+            screen.clear();
             if (rootNode != null) {
                 rootNode.recycle();
             }
         }
     }
+
+    /** Messages seen in the current screen read, in order: {sender, text}. */
+    private final List<String[]> screen = new ArrayList<>();
 
     /**
      * App-specific extraction using known resource IDs.
@@ -292,26 +309,10 @@ public class ChatExtractorService extends AccessibilityService {
         try {
             // Heuristic: Nodes with visible text that are not too short
             CharSequence text = node.getText();
-            if (text != null && text.length() > 1) {
-
-                // Skip obvious non-message text (buttons, headers, etc.)
+            if (text != null) {
                 String textStr = text.toString().trim();
-                if (isLikelyMessage(textStr)) {
-
-                    String sender = determineSender(node);
-                    String timestamp = extractTimestamp(node);
-
-                    Map<String, String> message = new HashMap<>();
-                    message.put("sender", sender);
-                    message.put("text", textStr);
-                    message.put("timestamp", timestamp != null ? timestamp : getCurrentTime());
-                    message.put("package", currentForegroundPackage != null ? currentForegroundPackage : "unknown");
-                    message.put("extracted_at", getCurrentTime());
-
-                    if (!isDuplicate(message)) {
-                        extractedMessages.add(message);
-                        Log.d(TAG, "New message extracted [" + sender + "]: " + truncate(textStr, 60));
-                    }
+                if (MessageStore.isLikelyMessage(textStr)) {
+                    screen.add(new String[] {determineSender(node), textStr});
                 }
             }
 
@@ -326,14 +327,6 @@ public class ChatExtractorService extends AccessibilityService {
         } catch (Exception e) {
             Log.e(TAG, "Error while traversing node", e);
         }
-    }
-
-    private boolean isLikelyMessage(String text) {
-        // Filter out common UI noise
-        if (text.length() < 2) return false;
-        if (text.matches("^[0-9:]+( AM| PM)?$")) return false; // pure timestamps
-        if (text.equalsIgnoreCase("send") || text.equalsIgnoreCase("type a message")) return false;
-        return true;
     }
 
     /**
@@ -375,18 +368,6 @@ public class ChatExtractorService extends AccessibilityService {
         return null;
     }
 
-    private boolean isDuplicate(Map<String, String> newMsg) {
-        String newText = newMsg.get("text");
-        String newSender = newMsg.get("sender");
-
-        for (Map<String, String> existing : extractedMessages) {
-            if (existing.get("text").equals(newText) && existing.get("sender").equals(newSender)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     // ============================================================
     // AUTO-SCROLLING
     // ============================================================
@@ -396,6 +377,7 @@ public class ChatExtractorService extends AccessibilityService {
         try {
             root = getRootInActiveWindow();
             if (root == null) return;
+            if (!activeWindowIsTarget(root)) return; // never scroll another app
 
             AccessibilityNodeInfo scrollable = findFirstScrollableNode(root);
             if (scrollable != null) {
@@ -403,7 +385,11 @@ public class ChatExtractorService extends AccessibilityService {
                 if (scrolled) {
                     Log.d(TAG, "Auto-scrolled chat");
                 }
-                scrollable.recycle();
+                // When the root itself is scrollable, recycling it here AND in finally
+                // threw "Already in the pool" and crashed the service.
+                if (scrollable != root) {
+                    scrollable.recycle();
+                }
             }
         } catch (Exception e) {
             Log.e(TAG, "Auto-scroll failed", e);
@@ -421,6 +407,7 @@ public class ChatExtractorService extends AccessibilityService {
             if (child != null) {
                 AccessibilityNodeInfo result = findFirstScrollableNode(child);
                 if (result != null) {
+                    if (result != child) child.recycle(); // the path node is no longer needed
                     return result;
                 }
                 child.recycle();
@@ -437,14 +424,14 @@ public class ChatExtractorService extends AccessibilityService {
      * Returns a copy of all extracted messages.
      */
     public List<Map<String, String>> getExtractedMessages() {
-        return new ArrayList<>(extractedMessages);
+        return store.snapshot();
     }
 
     /**
      * Clears the in-memory message store.
      */
     public void clearMessages() {
-        extractedMessages.clear();
+        store.clear();
         Log.i(TAG, "Message store cleared");
     }
 
